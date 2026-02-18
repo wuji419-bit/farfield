@@ -11,10 +11,20 @@ import {
 } from "@farfield/protocol";
 import { z } from "zod";
 
+const ApiErrorCodeSchema = z.enum([
+  "AUTH_REQUIRED",
+  "AUTH_INVALID",
+  "AUTH_EXPIRED",
+  "DEBUG_DISABLED_REMOTE"
+]);
+
+export type ApiErrorCode = z.infer<typeof ApiErrorCodeSchema>;
+
 const ApiEnvelopeSchema = z
   .object({
     ok: z.boolean(),
-    error: z.string().optional()
+    error: z.string().optional(),
+    code: ApiErrorCodeSchema.optional()
   })
   .passthrough();
 
@@ -29,7 +39,10 @@ const HealthResponseSchema = z
         gitCommit: z.string().nullable().optional(),
         lastError: z.string().nullable(),
         historyCount: z.number().int().nonnegative(),
-        threadOwnerCount: z.number().int().nonnegative()
+        threadOwnerCount: z.number().int().nonnegative(),
+        host: z.string(),
+        port: z.number().int().positive(),
+        requiresAuth: z.boolean()
       })
       .passthrough()
   })
@@ -59,6 +72,35 @@ const CreateThreadResponseSchema = z
     threadId: z.string()
   })
   .merge(AppServerStartThreadResponseSchema)
+  .strict();
+
+const AuthSessionResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    authenticated: z.boolean(),
+    expiresAt: z.string().nullable(),
+    requiresAuth: z.boolean(),
+    remoteRequest: z.boolean(),
+    debugAvailable: z.boolean(),
+    fullControlAvailable: z.literal(true)
+  })
+  .strict();
+
+const AuthLoginResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    expiresAt: z.string().nullable()
+  })
+  .strict();
+
+const RemoteStatusResponseSchema = z
+  .object({
+    ok: z.literal(true),
+    tailscaleInstalled: z.boolean(),
+    tailscaleIps: z.array(z.string()),
+    host: z.string(),
+    port: z.number().int().positive()
+  })
   .strict();
 
 const TraceStatusSchema = z
@@ -111,13 +153,23 @@ const HistoryDetailSchema = z
   })
   .strict();
 
+export class ApiRequestError extends Error {
+  public readonly code: ApiErrorCode | null;
+
+  public constructor(message: string, code: ApiErrorCode | null) {
+    super(message);
+    this.name = "ApiRequestError";
+    this.code = code;
+  }
+}
+
 async function request(path: string, init?: RequestInit): Promise<unknown> {
   const response = await fetch(path, init);
   const data = (await response.json()) as unknown;
   const envelope = ApiEnvelopeSchema.parse(data);
 
   if (!response.ok || !envelope.ok) {
-    throw new Error(typeof envelope.error === "string" ? envelope.error : "Request failed");
+    throw new ApiRequestError(envelope.error ?? "Request failed", envelope.code ?? null);
   }
 
   return data;
@@ -134,6 +186,35 @@ function stripOk(value: unknown): unknown {
 
 export async function getHealth(): Promise<z.infer<typeof HealthResponseSchema>> {
   return HealthResponseSchema.parse(await request("/api/health"));
+}
+
+export async function getAuthSession(): Promise<z.infer<typeof AuthSessionResponseSchema>> {
+  return AuthSessionResponseSchema.parse(await request("/api/auth/session"));
+}
+
+export async function loginWithPin(pin: string): Promise<z.infer<typeof AuthLoginResponseSchema>> {
+  const data = await request("/api/auth/login", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({ pin })
+  });
+  return AuthLoginResponseSchema.parse(data);
+}
+
+export async function logout(): Promise<void> {
+  await request("/api/auth/logout", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify({})
+  });
+}
+
+export async function getRemoteStatus(): Promise<z.infer<typeof RemoteStatusResponseSchema>> {
+  return RemoteStatusResponseSchema.parse(await request("/api/remote/status"));
 }
 
 export async function listThreads(options: {

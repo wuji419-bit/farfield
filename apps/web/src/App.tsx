@@ -25,19 +25,24 @@ import {
 } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
+  ApiRequestError,
   createThread,
+  getAuthSession,
   getHealth,
   getHistoryEntry,
   getLiveState,
   getPendingUserInputRequests,
+  getRemoteStatus,
   getStreamEvents,
   readThread,
   getTraceStatus,
   interruptThread,
+  loginWithPin,
   listCollaborationModes,
   listModels,
   listDebugHistory,
   listThreads,
+  logout,
   markTrace,
   replayHistoryEntry,
   sendMessage,
@@ -80,8 +85,16 @@ type ReadThreadResponse = Awaited<ReturnType<typeof readThread>>;
 type TraceStatus = Awaited<ReturnType<typeof getTraceStatus>>;
 type HistoryResponse = Awaited<ReturnType<typeof listDebugHistory>>;
 type HistoryDetail = Awaited<ReturnType<typeof getHistoryEntry>>;
+type AuthSession = Awaited<ReturnType<typeof getAuthSession>>;
+type RemoteStatus = Awaited<ReturnType<typeof getRemoteStatus>>;
 type PendingRequest = ReturnType<typeof getPendingUserInputRequests>[number];
 type Thread = ThreadsResponse["data"][number];
+type LiveConnectionState = "connecting" | "connected" | "reconnecting";
+type PendingResponseState = {
+  threadId: string;
+  baselineUpdatedAt: number;
+  baselineItemCount: number;
+};
 
 /* ── Helpers ────────────────────────────────────────────────── */
 function formatDate(value: number | string | null | undefined): string {
@@ -102,6 +115,21 @@ function threadLabel(thread: Thread): string {
 
 function toErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isAuthError(err: unknown): boolean {
+  if (!(err instanceof ApiRequestError)) {
+    return false;
+  }
+  return (
+    err.code === "AUTH_REQUIRED" ||
+    err.code === "AUTH_INVALID" ||
+    err.code === "AUTH_EXPIRED"
+  );
+}
+
+function isDebugDisabledError(err: unknown): boolean {
+  return err instanceof ApiRequestError && err.code === "DEBUG_DISABLED_REMOTE";
 }
 
 const DEFAULT_EFFORT_OPTIONS = ["minimal", "low", "medium", "high", "xhigh"] as const;
@@ -315,6 +343,11 @@ export function App(): React.JSX.Element {
 
   /* State */
   const [error, setError] = useState("");
+  const [authSession, setAuthSession] = useState<AuthSession | null>(null);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
+  const [authPin, setAuthPin] = useState("");
+  const [isAuthSubmitting, setIsAuthSubmitting] = useState(false);
+  const [copiedCommand, setCopiedCommand] = useState("");
   const [health, setHealth] = useState<Health | null>(null);
   const [threads, setThreads] = useState<ThreadsResponse["data"]>([]);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialUiState.threadId);
@@ -341,6 +374,9 @@ export function App(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<"chat" | "debug">(initialUiState.tab);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [sseReconnectAttempt, setSseReconnectAttempt] = useState(0);
+  const [liveConnectionState, setLiveConnectionState] = useState<LiveConnectionState>("connecting");
+  const [pendingResponseState, setPendingResponseState] = useState<PendingResponseState | null>(null);
   const [isChatAtBottom, setIsChatAtBottom] = useState(true);
   const [visibleChatItemLimit, setVisibleChatItemLimit] = useState(INITIAL_VISIBLE_CHAT_ITEMS);
   const [suppressEntryAnimations, setSuppressEntryAnimations] = useState(false);
@@ -353,7 +389,9 @@ export function App(): React.JSX.Element {
   /* Refs */
   const selectedThreadIdRef = useRef<string | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
+  const sseReconnectTimerRef = useRef<number | null>(null);
   const coreRefreshIntervalRef = useRef<number | null>(null);
+  const selectedThreadPollIntervalRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const chatContentRef = useRef<HTMLDivElement>(null);
   const lastAppliedModeSignatureRef = useRef("");
@@ -490,6 +528,11 @@ export function App(): React.JSX.Element {
   }, [firstVisibleChatItemIndex, turns]);
   const lastTurn = turns[turns.length - 1];
   const isGenerating = lastTurn?.status === "in-progress";
+  const isWaitingForResponse =
+    pendingResponseState !== null &&
+    pendingResponseState.threadId === selectedThreadId &&
+    !isGenerating;
+  const isResponseActive = isGenerating || isWaitingForResponse;
   const commitLabel = health?.state.gitCommit ?? "unknown";
   const allSystemsReady =
     health?.state.appReady === true &&
@@ -500,25 +543,82 @@ export function App(): React.JSX.Element {
     health?.state.ipcConnected === false ||
     health?.state.ipcInitialized === false;
   const allowEntryLayoutAnimations = !suppressEntryAnimations;
+  const requiresAuth = authSession?.requiresAuth ?? false;
+  const isAuthenticated = authSession?.authenticated ?? false;
+  const debugTabAvailable = authSession?.debugAvailable ?? true;
+  const isLocked = authSession !== null && requiresAuth && !isAuthenticated;
+  const canAccessCore = authSession !== null && (!requiresAuth || isAuthenticated);
+  const tailscaleConnectUrls = useMemo(
+    () =>
+      (remoteStatus?.tailscaleIps ?? []).map(
+        (ip) => `http://${ip}:${String(remoteStatus?.port ?? 4312)}`
+      ),
+    [remoteStatus?.port, remoteStatus?.tailscaleIps]
+  );
+  const liveConnectionLabel =
+    liveConnectionState === "connected"
+      ? "Live connected"
+      : liveConnectionState === "reconnecting"
+        ? "Live reconnecting"
+        : "Live connecting";
+  const liveConnectionToneClass =
+    liveConnectionState === "connected"
+      ? "text-emerald-600 dark:text-emerald-400"
+      : "text-amber-600 dark:text-amber-400";
 
   /* Data loading */
-  const loadCoreData = useCallback(async () => {
-    const [nh, nt, nm, nmo, ntr, nhist] = await Promise.all([
+  const handleRequestError = useCallback((err: unknown) => {
+    if (isAuthError(err)) {
+      setError("Session requires authentication. Enter your PIN to continue.");
+      setAuthSession((current) => {
+        if (!current) {
+          return current;
+        }
+        return {
+          ...current,
+          authenticated: false,
+          expiresAt: null
+        };
+      });
+      setActiveTab("chat");
+      setTraceStatus(null);
+      setHistory([]);
+      return;
+    }
+
+    if (isDebugDisabledError(err)) {
+      setError("Debug tab is disabled for remote sessions.");
+      setActiveTab("chat");
+      setTraceStatus(null);
+      setHistory([]);
+      return;
+    }
+
+    setError(toErrorMessage(err));
+  }, []);
+
+  const loadAuthContext = useCallback(async (): Promise<AuthSession> => {
+    const [session, remote] = await Promise.all([getAuthSession(), getRemoteStatus()]);
+    setAuthSession(session);
+    setRemoteStatus(remote);
+    return session;
+  }, []);
+
+  const loadCoreData = useCallback(async (session: AuthSession) => {
+    const [nh, nt, nm, nmo] = await Promise.all([
       getHealth(),
       listThreads({ limit: 80, archived: false, all: true, maxPages: 20 }),
       listCollaborationModes(),
-      listModels(),
-      getTraceStatus(),
-      listDebugHistory(120)
+      listModels()
     ]);
     setHealth(nh);
     setThreads(nt.data);
     setModes(nm.data);
     setModels(nmo.data);
-    setTraceStatus(ntr);
-    setHistory(nhist.history);
     setSelectedThreadId((cur) => {
-      if (cur) return cur;
+      if (cur && nt.data.some((thread) => thread.id === cur)) {
+        return cur;
+      }
       return nt.data[0]?.id ?? null;
     });
     setSelectedModeKey((cur) => {
@@ -526,6 +626,19 @@ export function App(): React.JSX.Element {
       const nonPlanDefault = nm.data.find((mode) => !isPlanModeOption(mode));
       return nonPlanDefault?.mode ?? nm.data[0]?.mode ?? "";
     });
+
+    if (session.debugAvailable) {
+      const [ntr, nhist] = await Promise.all([getTraceStatus(), listDebugHistory(120)]);
+      setTraceStatus(ntr);
+      setHistory(nhist.history);
+      return;
+    }
+
+    setTraceStatus(null);
+    setHistory([]);
+    setSelectedHistoryId("");
+    setHistoryDetail(null);
+    setActiveTab("chat");
   }, []);
 
   const loadSelectedThread = useCallback(async (threadId: string) => {
@@ -543,10 +656,16 @@ export function App(): React.JSX.Element {
     setStreamEvents(stream.events);
   }, []);
 
-  const loadLiveData = useCallback(async () => {
-    const [nh, nhist] = await Promise.all([getHealth(), listDebugHistory(120)]);
+  const loadLiveData = useCallback(async (session: AuthSession) => {
+    const nh = await getHealth();
     setHealth(nh);
-    setHistory(nhist.history);
+    if (session.debugAvailable) {
+      const nhist = await listDebugHistory(120);
+      setHistory(nhist.history);
+    } else {
+      setHistory([]);
+    }
+
     if (selectedThreadIdRef.current) {
       await loadSelectedThread(selectedThreadIdRef.current);
     }
@@ -555,16 +674,41 @@ export function App(): React.JSX.Element {
   const refreshAll = useCallback(async () => {
     try {
       setError("");
-      await loadCoreData();
-      if (selectedThreadIdRef.current) await loadSelectedThread(selectedThreadIdRef.current);
+      const session = await loadAuthContext();
+      if (session.requiresAuth && !session.authenticated) {
+        setActiveTab("chat");
+        setTraceStatus(null);
+        setHistory([]);
+        setLiveState(null);
+        setReadThreadState(null);
+        setStreamEvents([]);
+        return;
+      }
+
+      await loadCoreData(session);
+      if (selectedThreadIdRef.current) {
+        await loadSelectedThread(selectedThreadIdRef.current);
+      }
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     }
-  }, [loadCoreData, loadSelectedThread]);
+  }, [handleRequestError, loadAuthContext, loadCoreData, loadSelectedThread]);
 
   useEffect(() => {
     selectedThreadIdRef.current = selectedThreadId;
   }, [selectedThreadId]);
+
+  useEffect(() => {
+    setSelectedThreadId((current) => {
+      if (!current) {
+        return threads[0]?.id ?? null;
+      }
+      if (threads.some((thread) => thread.id === current)) {
+        return current;
+      }
+      return threads[0]?.id ?? null;
+    });
+  }, [threads]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -589,39 +733,158 @@ export function App(): React.JSX.Element {
   }, [refreshAll]);
 
   useEffect(() => {
+    if (!canAccessCore || !authSession) {
+      if (coreRefreshIntervalRef.current) {
+        window.clearInterval(coreRefreshIntervalRef.current);
+      }
+      coreRefreshIntervalRef.current = null;
+      return;
+    }
     coreRefreshIntervalRef.current = window.setInterval(() => {
-      void loadCoreData().catch((e) => setError(toErrorMessage(e)));
+      void loadCoreData(authSession).catch((e) => handleRequestError(e));
     }, 5000);
     return () => {
       if (coreRefreshIntervalRef.current) window.clearInterval(coreRefreshIntervalRef.current);
     };
-  }, [loadCoreData]);
+  }, [authSession, canAccessCore, handleRequestError, loadCoreData]);
 
   useEffect(() => {
+    if (!canAccessCore) {
+      setLiveState(null);
+      setReadThreadState(null);
+      setStreamEvents([]);
+      return;
+    }
+
     if (!selectedThreadId) {
       setLiveState(null);
       setReadThreadState(null);
       setStreamEvents([]);
       return;
     }
-    void loadSelectedThread(selectedThreadId).catch((e) => setError(toErrorMessage(e)));
-  }, [loadSelectedThread, selectedThreadId]);
+    void loadSelectedThread(selectedThreadId).catch((e) => handleRequestError(e));
+  }, [canAccessCore, handleRequestError, loadSelectedThread, selectedThreadId]);
 
   useEffect(() => {
+    if (!canAccessCore || !authSession) {
+      setLiveConnectionState("connecting");
+      setSseReconnectAttempt(0);
+      return;
+    }
+
+    setLiveConnectionState(sseReconnectAttempt > 0 ? "reconnecting" : "connecting");
     const source = new EventSource("/events");
+    source.onopen = () => {
+      setLiveConnectionState("connected");
+    };
     source.onmessage = () => {
+      setLiveConnectionState("connected");
       if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
-        void loadLiveData().catch((e) => setError(toErrorMessage(e)));
+        void loadLiveData(authSession).catch((e) => handleRequestError(e));
       }, 800);
     };
-    source.onerror = () => source.close();
+    source.onerror = () => {
+      setLiveConnectionState("reconnecting");
+      source.close();
+      if (sseReconnectTimerRef.current !== null) {
+        window.clearTimeout(sseReconnectTimerRef.current);
+      }
+      sseReconnectTimerRef.current = window.setTimeout(() => {
+        sseReconnectTimerRef.current = null;
+        setSseReconnectAttempt((attempt) => attempt + 1);
+      }, 1200);
+      void loadAuthContext()
+        .then((session) => {
+          if (session.requiresAuth && !session.authenticated) {
+            setError("Session expired. Enter your PIN to continue.");
+          }
+        })
+        .catch((e) => handleRequestError(e));
+    };
     return () => {
       if (refreshTimerRef.current) window.clearTimeout(refreshTimerRef.current);
+      if (sseReconnectTimerRef.current !== null) {
+        window.clearTimeout(sseReconnectTimerRef.current);
+      }
       source.close();
     };
-  }, [loadLiveData]);
+  }, [authSession, canAccessCore, handleRequestError, loadAuthContext, loadLiveData, sseReconnectAttempt]);
+
+  useEffect(() => {
+    if (!pendingResponseState) {
+      return;
+    }
+
+    if (pendingResponseState.threadId !== selectedThreadId) {
+      return;
+    }
+
+    if (isGenerating) {
+      setPendingResponseState(null);
+      return;
+    }
+
+    const conversationUpdatedAt = getConversationStateUpdatedAt(conversationState);
+    const hasConversationProgress =
+      conversationUpdatedAt > pendingResponseState.baselineUpdatedAt ||
+      conversationItemCount > pendingResponseState.baselineItemCount;
+
+    if (hasConversationProgress) {
+      setPendingResponseState(null);
+    }
+  }, [
+    conversationItemCount,
+    conversationState,
+    isGenerating,
+    pendingResponseState,
+    selectedThreadId
+  ]);
+
+  useEffect(() => {
+    if (selectedThreadPollIntervalRef.current !== null) {
+      window.clearInterval(selectedThreadPollIntervalRef.current);
+      selectedThreadPollIntervalRef.current = null;
+    }
+
+    if (!canAccessCore || !selectedThreadId) {
+      return;
+    }
+
+    const hasPendingResponseForSelectedThread =
+      pendingResponseState !== null && pendingResponseState.threadId === selectedThreadId;
+    const intervalMs =
+      liveConnectionState !== "connected"
+        ? 1200
+        : isGenerating || hasPendingResponseForSelectedThread
+          ? 900
+          : 2500;
+    selectedThreadPollIntervalRef.current = window.setInterval(() => {
+      void loadSelectedThread(selectedThreadId).catch((e) => handleRequestError(e));
+    }, intervalMs);
+
+    return () => {
+      if (selectedThreadPollIntervalRef.current !== null) {
+        window.clearInterval(selectedThreadPollIntervalRef.current);
+        selectedThreadPollIntervalRef.current = null;
+      }
+    };
+  }, [
+    canAccessCore,
+    handleRequestError,
+    isGenerating,
+    liveConnectionState,
+    pendingResponseState,
+    loadSelectedThread,
+    selectedThreadId
+  ]);
+
+  useEffect(() => {
+    if (!debugTabAvailable && activeTab === "debug") {
+      setActiveTab("chat");
+    }
+  }, [activeTab, debugTabAvailable]);
 
   useEffect(() => {
     if (!activeRequest) {
@@ -767,20 +1030,76 @@ export function App(): React.JSX.Element {
   }, [conversationState, selectedThreadId, suppressEntryAnimations]);
 
   /* Actions */
-  const submitMessage = useCallback(async (draft: string) => {
-    if (!selectedThreadId || !draft.trim()) return;
-    setIsBusy(true);
+  const copyCommand = useCallback(async (command: string) => {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+      setError("Clipboard is unavailable in this browser.");
+      return;
+    }
+
+    try {
+      await navigator.clipboard.writeText(command);
+      setCopiedCommand(command);
+      window.setTimeout(() => {
+        setCopiedCommand((current) => (current === command ? "" : current));
+      }, 1200);
+    } catch (e) {
+      handleRequestError(e);
+    }
+  }, [handleRequestError]);
+
+  const submitPin = useCallback(async () => {
+    const trimmed = authPin.trim();
+    if (!trimmed) {
+      setError("Enter your PIN to continue.");
+      return;
+    }
+
+    setIsAuthSubmitting(true);
     try {
       setError("");
-      await sendMessage({ threadId: selectedThreadId, text: draft });
-      pendingMaterializationThreadIdsRef.current.delete(selectedThreadId);
+      await loginWithPin(trimmed);
+      setAuthPin("");
       await refreshAll();
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
+    } finally {
+      setIsAuthSubmitting(false);
+    }
+  }, [authPin, handleRequestError, refreshAll]);
+
+  const logoutSession = useCallback(async () => {
+    try {
+      setError("");
+      await logout();
+      const session = await loadAuthContext();
+      if (session.requiresAuth && !session.authenticated) {
+        setActiveTab("chat");
+      }
+    } catch (e) {
+      handleRequestError(e);
+    }
+  }, [handleRequestError, loadAuthContext]);
+
+  const submitMessage = useCallback(async (draft: string) => {
+    if (!selectedThread || !draft.trim()) return;
+    setIsBusy(true);
+    setPendingResponseState({
+      threadId: selectedThread.id,
+      baselineUpdatedAt: getConversationStateUpdatedAt(conversationState),
+      baselineItemCount: conversationItemCount
+    });
+    try {
+      setError("");
+      await sendMessage({ threadId: selectedThread.id, text: draft });
+      pendingMaterializationThreadIdsRef.current.delete(selectedThread.id);
+      await refreshAll();
+    } catch (e) {
+      setPendingResponseState(null);
+      handleRequestError(e);
     } finally {
       setIsBusy(false);
     }
-  }, [refreshAll, selectedThreadId]);
+  }, [conversationItemCount, conversationState, handleRequestError, refreshAll, selectedThread]);
 
   const applyModeDraft = useCallback(async (draft: {
     modeKey: string;
@@ -820,11 +1139,11 @@ export function App(): React.JSX.Element {
       await loadSelectedThread(selectedThreadId);
     } catch (e) {
       lastAppliedModeSignatureRef.current = previousSignature;
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     } finally {
       setIsModeSyncing(false);
     }
-  }, [isModeSyncing, loadSelectedThread, modes, selectedThreadId]);
+  }, [handleRequestError, isModeSyncing, loadSelectedThread, modes, selectedThreadId]);
 
   const submitPendingRequest = useCallback(async () => {
     if (!selectedThreadId || !activeRequest) return;
@@ -844,11 +1163,11 @@ export function App(): React.JSX.Element {
       });
       await refreshAll();
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     } finally {
       setIsBusy(false);
     }
-  }, [activeRequest, answerDraft, refreshAll, selectedThreadId]);
+  }, [activeRequest, answerDraft, handleRequestError, refreshAll, selectedThreadId]);
 
   const skipPendingRequest = useCallback(async () => {
     if (!selectedThreadId || !activeRequest) return;
@@ -862,11 +1181,11 @@ export function App(): React.JSX.Element {
       });
       await refreshAll();
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     } finally {
       setIsBusy(false);
     }
-  }, [activeRequest, refreshAll, selectedThreadId]);
+  }, [activeRequest, handleRequestError, refreshAll, selectedThreadId]);
 
   const runInterrupt = useCallback(async () => {
     if (!selectedThreadId) return;
@@ -876,11 +1195,11 @@ export function App(): React.JSX.Element {
       await interruptThread({ threadId: selectedThreadId });
       await refreshAll();
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     } finally {
       setIsBusy(false);
     }
-  }, [refreshAll, selectedThreadId]);
+  }, [handleRequestError, refreshAll, selectedThreadId]);
 
   const loadHistoryDetail = useCallback(async (id: string) => {
     if (!id) { setHistoryDetail(null); return; }
@@ -889,8 +1208,11 @@ export function App(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
-    void loadHistoryDetail(selectedHistoryId).catch((e) => setError(toErrorMessage(e)));
-  }, [loadHistoryDetail, selectedHistoryId]);
+    if (!debugTabAvailable) {
+      return;
+    }
+    void loadHistoryDetail(selectedHistoryId).catch((e) => handleRequestError(e));
+  }, [debugTabAvailable, handleRequestError, loadHistoryDetail, selectedHistoryId]);
 
   const handleAnswerChange = useCallback(
     (questionId: string, field: "option" | "freeform", value: string) => {
@@ -918,11 +1240,11 @@ export function App(): React.JSX.Element {
       setMobileSidebarOpen(false);
       await refreshAll();
     } catch (e) {
-      setError(toErrorMessage(e));
+      handleRequestError(e);
     } finally {
       setIsBusy(false);
     }
-  }, [refreshAll]);
+  }, [handleRequestError, refreshAll]);
 
   const renderSidebarContent = (viewport: "desktop" | "mobile"): React.JSX.Element => (
     <>
@@ -1085,9 +1407,110 @@ export function App(): React.JSX.Element {
     </>
   );
 
+  const tailscaleUpCommand = "tailscale up";
+  const runRemoteCommand = "FARFIELD_AUTH_PIN=<your-pin> pnpm dev:remote";
+  const tailscaleIpCommand = "tailscale ip -4";
+
   /* ── Render ─────────────────────────────────────────────── */
   return (
     <TooltipProvider delayDuration={120}>
+      {authSession === null ? (
+        <div className="min-h-screen flex items-center justify-center bg-background px-4">
+          <div className="text-sm text-muted-foreground">Connecting to Farfield...</div>
+        </div>
+      ) : isLocked ? (
+        <div className="min-h-screen flex items-center justify-center bg-background px-4 py-8">
+          <div className="w-full max-w-2xl rounded-2xl border border-border bg-card p-6 shadow-sm space-y-6">
+            <div className="space-y-1">
+              <h1 className="text-xl font-semibold">Farfield is locked</h1>
+              <p className="text-sm text-muted-foreground">
+                Enter your PIN to continue with full remote control.
+              </p>
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="remote-pin">PIN</Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="remote-pin"
+                  value={authPin}
+                  onChange={(e) => setAuthPin(e.target.value)}
+                  type="password"
+                  inputMode="numeric"
+                  autoComplete="current-password"
+                  placeholder="Enter PIN"
+                  className="h-10 text-base"
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      void submitPin();
+                    }
+                  }}
+                />
+                <Button type="button" onClick={() => void submitPin()} disabled={isAuthSubmitting}>
+                  {isAuthSubmitting ? "Unlocking..." : "Unlock"}
+                </Button>
+              </div>
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-border/70 bg-muted/20 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-medium">Remote access setup</span>
+                <span className="text-xs text-muted-foreground">
+                  Debug: {authSession.debugAvailable ? "Enabled" : "Disabled"}
+                </span>
+              </div>
+              <div className="text-xs text-muted-foreground space-y-1">
+                <div>Tailscale installed: {remoteStatus?.tailscaleInstalled ? "Yes" : "No"}</div>
+                <div>Host binding: {remoteStatus?.host ?? "unknown"}:{String(remoteStatus?.port ?? 4311)}</div>
+              </div>
+
+              {[tailscaleUpCommand, runRemoteCommand, tailscaleIpCommand].map((command) => (
+                <div key={command} className="flex items-center gap-2">
+                  <code className="flex-1 rounded-md bg-background px-2 py-1 text-xs overflow-x-auto">
+                    {command}
+                  </code>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7"
+                    onClick={() => void copyCommand(command)}
+                  >
+                    {copiedCommand === command ? "Copied" : "Copy"}
+                  </Button>
+                </div>
+              ))}
+
+              <div className="space-y-1">
+                <div className="text-xs font-medium">Open from iPhone:</div>
+                {tailscaleConnectUrls.length > 0 ? (
+                  tailscaleConnectUrls.map((url) => (
+                    <div key={url} className="flex items-center gap-2">
+                      <code className="flex-1 rounded-md bg-background px-2 py-1 text-xs overflow-x-auto">
+                        {url}
+                      </code>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7"
+                        onClick={() => void copyCommand(url)}
+                      >
+                        {copiedCommand === url ? "Copied" : "Copy"}
+                      </Button>
+                    </div>
+                  ))
+                ) : (
+                  <div className="text-xs text-muted-foreground">
+                    No Tailscale IPv4 address found yet. Run `tailscale up` on this Mac.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : (
       <div className="app-shell flex bg-background text-foreground font-sans">
 
       {/* Mobile sidebar backdrop */}
@@ -1162,30 +1585,40 @@ export function App(): React.JSX.Element {
               <div className="text-sm font-medium truncate leading-5">
                 {selectedThread ? threadLabel(selectedThread) : "No thread selected"}
               </div>
-              {isGenerating && (
-                <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                  <Loader2 size={9} className="animate-spin" />
-                  <span>generating</span>
-                </div>
-              )}
             </div>
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
+            <span className={`hidden sm:inline text-[11px] mr-1 ${liveConnectionToneClass}`}>
+              {liveConnectionLabel}
+            </span>
             <IconBtn
               onClick={() => void refreshAll()}
-              disabled={isBusy}
+              disabled={isBusy || isAuthSubmitting}
               title="Refresh"
             >
               <RefreshCcw size={14} className={isBusy ? "animate-spin" : ""} />
             </IconBtn>
-            <IconBtn
-              onClick={() => setActiveTab(activeTab === "debug" ? "chat" : "debug")}
-              active={activeTab === "debug"}
-              title="Debug"
-            >
-              <Bug size={14} />
-            </IconBtn>
+            {debugTabAvailable && (
+              <IconBtn
+                onClick={() => setActiveTab(activeTab === "debug" ? "chat" : "debug")}
+                active={activeTab === "debug"}
+                title="Debug"
+              >
+                <Bug size={14} />
+              </IconBtn>
+            )}
+            {requiresAuth && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+                onClick={() => void logoutSession()}
+              >
+                Lock
+              </Button>
+            )}
             <IconBtn onClick={toggleTheme} title="Toggle theme">
               {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
             </IconBtn>
@@ -1235,7 +1668,7 @@ export function App(): React.JSX.Element {
                 >
                   {turns.length === 0 ? (
                     <div className="text-center py-20 text-sm text-muted-foreground">
-                      {selectedThreadId ? "No messages yet" : "Select a thread from the sidebar"}
+                      {selectedThread ? "No messages yet" : "Select a thread from the sidebar"}
                     </div>
                   ) : (
                     <motion.div layout={allowEntryLayoutAnimations} className="space-y-8">
@@ -1336,10 +1769,17 @@ export function App(): React.JSX.Element {
 
                 {/* Composer */}
                 <div className="flex flex-col gap-2">
+                  {isResponseActive && (
+                    <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Loader2 size={9} className="animate-spin" />
+                      <span>{isGenerating ? "generating" : "awaiting response"}</span>
+                    </div>
+                  )}
                   <ChatComposer
-                    canSend={Boolean(selectedThreadId)}
+                    canSend={Boolean(selectedThread)}
                     isBusy={isBusy}
                     isGenerating={isGenerating}
+                    isWaitingForResponse={isWaitingForResponse}
                     onInterrupt={runInterrupt}
                     onSend={submitMessage}
                   />
@@ -1443,7 +1883,7 @@ export function App(): React.JSX.Element {
         )}
 
         {/* ── Debug tab ─────────────────────────────────────── */}
-        {activeTab === "debug" && (
+        {activeTab === "debug" && debugTabAvailable && (
           <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
             <div className="flex-1 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_300px] min-h-0 divide-y md:divide-y-0 md:divide-x divide-border overflow-hidden">
 
@@ -1611,6 +2051,7 @@ export function App(): React.JSX.Element {
         )}
       </div>
       </div>
+      )}
     </TooltipProvider>
   );
 }

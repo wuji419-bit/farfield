@@ -7,6 +7,7 @@ type ChatComposerProps = {
   canSend: boolean;
   isBusy: boolean;
   isGenerating: boolean;
+  isWaitingForResponse: boolean;
   onInterrupt: () => void | Promise<void>;
   onSend: (text: string) => void | Promise<void>;
 };
@@ -15,6 +16,7 @@ export function ChatComposer({
   canSend,
   isBusy,
   isGenerating,
+  isWaitingForResponse,
   onInterrupt,
   onSend
 }: ChatComposerProps): React.JSX.Element {
@@ -78,16 +80,18 @@ export function ChatComposer({
       await onInterrupt();
       return;
     }
-    if (!draft.trim() || !canSend || isBusy) {
+    if (!draft.trim() || !canSend || isBusy || isWaitingForResponse) {
       return;
     }
 
     await onSend(draft);
     setDraft("");
     previousHeightRef.current = 0;
-  }, [canSend, draft, isBusy, isGenerating, onInterrupt, onSend]);
+  }, [canSend, draft, isBusy, isGenerating, isWaitingForResponse, onInterrupt, onSend]);
 
-  const disableSend = isGenerating ? !canSend || isBusy : !canSend || isBusy || !draft.trim();
+  const disableSend = isGenerating
+    ? !canSend || isBusy
+    : !canSend || isBusy || isWaitingForResponse || !draft.trim();
 
   return (
     <div className="flex items-end gap-2 rounded-[28px] border border-border bg-card pl-4 pr-2.5 py-2.5 focus-within:border-muted-foreground/40 transition-colors">
@@ -123,7 +127,7 @@ export function ChatComposer({
       >
         {isGenerating ? (
           <CirclePause size={13} />
-        ) : isBusy ? (
+        ) : isBusy || isWaitingForResponse ? (
           <Loader2 size={13} className="animate-spin" />
         ) : (
           <ArrowUp size={13} />

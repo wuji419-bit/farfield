@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  AuthErrorBodySchema,
+  AuthSessionResponseSchema,
+  LoginBodySchema,
   parseBody,
   ReplayBodySchema,
+  RemoteStatusResponseSchema,
   SendMessageBodySchema,
   SetModeBodySchema,
   SubmitUserInputBodySchema
@@ -57,5 +61,49 @@ describe("server request schemas", () => {
     });
 
     expect(parsed.waitForResponse).toBe(true);
+  });
+
+  it("validates login body", () => {
+    const parsed = parseBody(LoginBodySchema, {
+      pin: "1234"
+    });
+
+    expect(parsed.pin).toBe("1234");
+  });
+
+  it("validates auth session response", () => {
+    const parsed = parseBody(AuthSessionResponseSchema, {
+      ok: true,
+      authenticated: false,
+      expiresAt: null,
+      requiresAuth: true,
+      remoteRequest: true,
+      debugAvailable: false,
+      fullControlAvailable: true
+    });
+
+    expect(parsed.requiresAuth).toBe(true);
+  });
+
+  it("validates remote status response", () => {
+    const parsed = parseBody(RemoteStatusResponseSchema, {
+      ok: true,
+      tailscaleInstalled: true,
+      tailscaleIps: ["100.64.0.2"],
+      host: "0.0.0.0",
+      port: 4311
+    });
+
+    expect(parsed.port).toBe(4311);
+  });
+
+  it("validates auth error shape", () => {
+    const parsed = parseBody(AuthErrorBodySchema, {
+      ok: false,
+      error: "Authentication is required.",
+      code: "AUTH_REQUIRED"
+    });
+
+    expect(parsed.code).toBe("AUTH_REQUIRED");
   });
 });

@@ -15,14 +15,27 @@ import {
   type SendRequestOptions
 } from "@farfield/api";
 import {
+  type AppServerResumeThreadResponse,
   type CollaborationMode,
   type IpcFrame,
+  type TurnStartParams,
+  TurnStartParamsSchema,
   parseThreadStreamStateChangedBroadcast,
   parseUserInputResponsePayload
 } from "@farfield/protocol";
 import {
+  type AuthErrorCode,
+  AuthService
+} from "./auth.js";
+import {
+  AuthSessionResponseSchema,
+  AuthErrorBodySchema,
   InterruptBodySchema,
+  LoginBodySchema,
+  LoginResponseSchema,
+  LogoutResponseSchema,
   parseBody,
+  RemoteStatusResponseSchema,
   ReplayBodySchema,
   SendMessageBodySchema,
   StartThreadBodySchema,
@@ -32,14 +45,23 @@ import {
   TraceStartBodySchema
 } from "./http-schemas.js";
 import { logger } from "./logger.js";
+import {
+  getRequestNetworkInfo
+} from "./network.js";
+import {
+  getRemoteStatusSnapshot
+} from "./remote-status.js";
 import { resolveOwnerClientId } from "./thread-owner.js";
 
 const HOST = process.env["HOST"] ?? "127.0.0.1";
 const PORT = Number(process.env["PORT"] ?? 4311);
+const authService = new AuthService(HOST);
+const authConfig = authService.getConfig();
 const HISTORY_LIMIT = 2_000;
 const USER_AGENT = "farfield/0.2.0";
 const IPC_RECONNECT_DELAY_MS = 1_000;
 const ANSI_ESCAPE_REGEX = /\u001B\[[0-?]*[ -/]*[@-~]/g;
+const LOG_RAW_PROTOCOL_ERRORS = process.env["FARFIELD_LOG_RAW_PROTOCOL_ERRORS"] === "1";
 
 const TRACE_DIR = path.resolve(process.cwd(), "traces");
 const DEFAULT_WORKSPACE = path.resolve(process.cwd());
@@ -82,14 +104,19 @@ function resolveGitCommitHash(): string | null {
   }
 }
 
-function jsonResponse(res: ServerResponse, statusCode: number, body: unknown): void {
+type ResponseHeaders = Record<string, string | number>;
+
+function jsonResponse(
+  res: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  headers: ResponseHeaders = {}
+): void {
   const encoded = Buffer.from(JSON.stringify(body), "utf8");
   res.writeHead(statusCode, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": encoded.length,
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "content-type",
-    "Access-Control-Allow-Methods": "GET,POST,OPTIONS"
+    ...headers
   });
   res.end(encoded);
 }
@@ -164,6 +191,7 @@ interface ActiveTrace {
 
 const history: HistoryEntry[] = [];
 const historyById = new Map<string, unknown>();
+const invalidThreadStreamFramesLogged = new WeakSet<IpcFrame>();
 
 const threadOwnerById = new Map<string, string>();
 const streamEventsByThreadId = new Map<string, IpcFrame[]>();
@@ -177,6 +205,9 @@ const runtimeState = {
   appExecutable: resolveCodexExecutablePath(),
   socketPath: resolveIpcSocketPath(),
   gitCommit: resolveGitCommitHash(),
+  host: HOST,
+  port: PORT,
+  requiresAuth: authConfig.requiresAuth,
   appReady: false,
   ipcConnected: false,
   ipcInitialized: false,
@@ -387,6 +418,55 @@ function requireIpcReady(res: ServerResponse): boolean {
   return false;
 }
 
+function isUnprotectedApiPath(pathname: string): boolean {
+  return (
+    pathname === "/api/health" ||
+    pathname === "/api/remote/status" ||
+    pathname.startsWith("/api/auth/")
+  );
+}
+
+function requiresAuthForPath(pathname: string): boolean {
+  if (!authConfig.requiresAuth) {
+    return false;
+  }
+
+  if (pathname === "/events") {
+    return true;
+  }
+
+  if (!pathname.startsWith("/api/")) {
+    return false;
+  }
+
+  return !isUnprotectedApiPath(pathname);
+}
+
+function respondAuthError(
+  res: ServerResponse,
+  code: AuthErrorCode | "DEBUG_DISABLED_REMOTE",
+  message: string,
+  clearCookie: boolean
+): void {
+  const statusCode = code === "DEBUG_DISABLED_REMOTE" ? 403 : 401;
+  const body = AuthErrorBodySchema.parse({
+    ok: false,
+    error: message,
+    code
+  });
+
+  jsonResponse(
+    res,
+    statusCode,
+    body,
+    clearCookie ? { "Set-Cookie": authService.getClearCookieHeader() } : {}
+  );
+}
+
+function isDebugRoute(pathname: string): boolean {
+  return pathname.startsWith("/api/debug");
+}
+
 function scheduleIpcReconnect(): void {
   if (reconnectTimer) {
     return;
@@ -452,6 +532,84 @@ function parseBoolean(value: string | null, fallback: boolean): boolean {
   return fallback;
 }
 
+function normalizeOptionalString(value: string | null | undefined): string | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+
+  return trimmed;
+}
+
+function createTurnStartTemplate(
+  threadId: string,
+  requestedCwd: string | undefined,
+  resume: AppServerResumeThreadResponse
+): TurnStartParams {
+  const cwd = normalizeOptionalString(requestedCwd) ?? normalizeOptionalString(resume.cwd);
+  const model = normalizeOptionalString(resume.model);
+  const effort = normalizeOptionalString(resume.reasoningEffort);
+  const approvalPolicy = normalizeOptionalString(resume.approvalPolicy);
+
+  return TurnStartParamsSchema.parse({
+    threadId,
+    input: [],
+    ...(cwd ? { cwd } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(approvalPolicy ? { approvalPolicy } : {}),
+    ...(resume.sandbox ? { sandboxPolicy: resume.sandbox } : {}),
+    summary: "auto",
+    attachments: []
+  });
+}
+
+function summarizeFrameForLog(frame: IpcFrame): Record<string, string | number | null> {
+  if (frame.type === "request") {
+    return {
+      frameType: frame.type,
+      method: frame.method,
+      requestId: frame.requestId,
+      sourceClientId: frame.sourceClientId ?? null
+    };
+  }
+
+  if (frame.type === "broadcast") {
+    return {
+      frameType: frame.type,
+      method: frame.method,
+      sourceClientId: frame.sourceClientId ?? null
+    };
+  }
+
+  if (frame.type === "response") {
+    return {
+      frameType: frame.type,
+      method: frame.method ?? null,
+      requestId: frame.requestId,
+      handledByClientId: frame.handledByClientId ?? null
+    };
+  }
+
+  if (frame.type === "client-discovery-request") {
+    return {
+      frameType: frame.type,
+      requestId: frame.requestId,
+      method: frame.request.method
+    };
+  }
+
+  return {
+    frameType: frame.type,
+    requestId: frame.requestId,
+    canHandle: frame.response.canHandle ? "true" : "false"
+  };
+}
+
 function getThreadLiveState(threadId: string): {
   ownerClientId: string | null;
   conversationState: unknown;
@@ -468,14 +626,18 @@ function getThreadLiveState(threadId: string): {
     try {
       return [parseThreadStreamStateChangedBroadcast(event)];
     } catch (error) {
-      logger.warn(
-        {
-          threadId,
-          error: toErrorMessage(error),
-          rawPayload: event
-        },
-        "invalid-thread-stream-event"
-      );
+      if (!invalidThreadStreamFramesLogged.has(event)) {
+        invalidThreadStreamFramesLogged.add(event);
+        logger.warn(
+          {
+            threadId,
+            error: toErrorMessage(error),
+            ...summarizeFrameForLog(event),
+            ...(LOG_RAW_PROTOCOL_ERRORS ? { rawPayload: event } : {})
+          },
+          "invalid-thread-stream-event"
+        );
+      }
       return [];
     }
   });
@@ -498,8 +660,12 @@ function getThreadLiveState(threadId: string): {
             threadId: error.details.threadId,
             eventIndex: error.details.eventIndex,
             patchIndex: error.details.patchIndex,
-            rawEvent: error.details.event,
-            rawPatch: error.details.patch
+            ...(LOG_RAW_PROTOCOL_ERRORS
+              ? {
+                  rawEvent: error.details.event,
+                  rawPatch: error.details.patch
+                }
+              : {})
           }
         : null;
     logger.error(
@@ -699,13 +865,102 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${HOST}:${PORT}`);
     const pathname = url.pathname;
     const segments = pathname.split("/").filter(Boolean);
+    const networkInfo = getRequestNetworkInfo(req);
+    const remoteRequest = networkInfo.isRemote;
+    const debugAvailable = !remoteRequest || authConfig.remoteDebugEnabled;
+
+    if (req.method === "GET" && pathname === "/api/health") {
+      jsonResponse(res, 200, {
+        ok: true,
+        state: getRuntimeStateSnapshot()
+      });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/remote/status") {
+      const status = getRemoteStatusSnapshot(HOST, PORT);
+      const response = RemoteStatusResponseSchema.parse({
+        ok: true,
+        tailscaleInstalled: status.tailscaleInstalled,
+        tailscaleIps: status.tailscaleIps,
+        host: status.host,
+        port: status.port
+      });
+      jsonResponse(res, 200, response);
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/auth/session") {
+      const session = authService.getSessionState(req.headers.cookie);
+      const response = AuthSessionResponseSchema.parse({
+        ok: true,
+        authenticated: session.authenticated,
+        expiresAt: session.expiresAt,
+        requiresAuth: authConfig.requiresAuth,
+        remoteRequest,
+        debugAvailable,
+        fullControlAvailable: true
+      });
+      jsonResponse(res, 200, response);
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/auth/login") {
+      const body = parseBody(LoginBodySchema, await readJsonBody(req));
+      const loginResult = authService.login(body.pin, networkInfo.remoteAddress ?? "unknown");
+      if (!loginResult.ok) {
+        respondAuthError(res, "AUTH_INVALID", loginResult.error ?? "PIN is incorrect.", true);
+        return;
+      }
+
+      const response = LoginResponseSchema.parse({
+        ok: true,
+        expiresAt: loginResult.expiresAt
+      });
+      jsonResponse(
+        res,
+        200,
+        response,
+        loginResult.setCookie ? { "Set-Cookie": loginResult.setCookie } : {}
+      );
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/auth/logout") {
+      const clearCookie = authService.logout(req.headers.cookie);
+      const response = LogoutResponseSchema.parse({ ok: true });
+      jsonResponse(res, 200, response, { "Set-Cookie": clearCookie });
+      return;
+    }
+
+    if (requiresAuthForPath(pathname)) {
+      const requirement = authService.requireSession(req.headers.cookie);
+      if (!requirement.ok) {
+        respondAuthError(
+          res,
+          requirement.code ?? "AUTH_REQUIRED",
+          requirement.error ?? "Authentication is required.",
+          requirement.clearCookie
+        );
+        return;
+      }
+    }
+
+    if (isDebugRoute(pathname) && !debugAvailable) {
+      respondAuthError(
+        res,
+        "DEBUG_DISABLED_REMOTE",
+        "Debug endpoints are disabled for remote sessions.",
+        false
+      );
+      return;
+    }
 
     if (req.method === "GET" && pathname === "/events") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-        "Access-Control-Allow-Origin": "*"
+        Connection: "keep-alive"
       });
 
       sseClients.add(res);
@@ -716,14 +971,6 @@ const server = http.createServer(async (req, res) => {
 
       req.on("close", () => {
         sseClients.delete(res);
-      });
-      return;
-    }
-
-    if (req.method === "GET" && pathname === "/api/health") {
-      jsonResponse(res, 200, {
-        ok: true,
-        state: getRuntimeStateSnapshot()
       });
       return;
     }
@@ -873,36 +1120,53 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (req.method === "POST" && segments[3] === "messages") {
-        const body = parseBody(SendMessageBodySchema, await readJsonBody(req));
+        if (!requireIpcReady(res)) {
+          return;
+        }
 
-        if (body.isSteering === true) {
-          jsonResponse(res, 400, {
-            ok: false,
-            error: "Steering messages are not supported on this endpoint."
-          });
+        const body = parseBody(SendMessageBodySchema, await readJsonBody(req));
+        let ownerClientId: string;
+        try {
+          ownerClientId = resolveOwnerClientId(threadOwnerById, threadId, body.ownerClientId);
+        } catch (error) {
+          const message = pushActionError("messages", error, { threadId });
+          jsonResponse(res, 409, { ok: false, error: message, threadId });
           return;
         }
 
         pushActionEvent("messages", "attempt", {
           threadId,
-          textLength: body.text.length
+          ownerClientId,
+          textLength: body.text.length,
+          isSteering: body.isSteering === true,
+          ...(body.cwd ? { cwd: body.cwd } : {})
         });
 
         try {
-          await runAppServerCall(() => appClient.sendUserMessage(threadId, body.text));
+          const resume = await runAppServerCall(() => appClient.resumeThread(threadId));
+          const turnStartTemplate = createTurnStartTemplate(threadId, body.cwd, resume);
+          await service.sendMessage({
+            threadId,
+            ownerClientId,
+            text: body.text,
+            isSteering: body.isSteering === true,
+            turnStartTemplate
+          });
         } catch (error) {
-          const message = pushActionError("messages", error, { threadId });
-          jsonResponse(res, 500, { ok: false, error: message, threadId });
+          const message = pushActionError("messages", error, { threadId, ownerClientId });
+          jsonResponse(res, 500, { ok: false, error: message, threadId, ownerClientId });
           return;
         }
 
         pushActionEvent("messages", "success", {
-          threadId
+          threadId,
+          ownerClientId
         });
 
         jsonResponse(res, 200, {
           ok: true,
-          threadId
+          threadId,
+          ownerClientId
         });
         return;
       }
@@ -1287,8 +1551,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, {
           "Content-Type": "application/x-ndjson",
           "Content-Length": data.length,
-          "Content-Disposition": `attachment; filename="${trace.id}.ndjson"`,
-          "Access-Control-Allow-Origin": "*"
+          "Content-Disposition": `attachment; filename="${trace.id}.ndjson"`
         });
         res.end(data);
         return;

@@ -7,8 +7,14 @@ import {
   AppServerListThreadsResponseSchema,
   type AppServerReadThreadResponse,
   AppServerReadThreadResponseSchema,
+  type AppServerResumeThreadResponse,
+  type AppServerSandboxPolicy,
+  type AppServerSandboxResponse,
+  AppServerResumeThreadRequestSchema,
+  AppServerResumeThreadResponseSchema,
   AppServerSendUserMessageRequestSchema,
-  AppServerSendUserMessageResponseSchema,
+  AppServerSendUserTurnRequestSchema,
+  AppServerSendUserTurnResponseSchema,
   type AppServerStartThreadResponse,
   AppServerStartThreadRequestSchema,
   AppServerStartThreadResponseSchema
@@ -54,6 +60,50 @@ export interface StartThreadOptions {
   sandbox?: string;
   approvalPolicy?: string;
   ephemeral?: boolean;
+}
+
+function requireResumeStringField(value: string | undefined, fieldName: string): string {
+  if (!value || value.trim().length === 0) {
+    throw new Error(`thread/resume did not return required field: ${fieldName}`);
+  }
+  return value;
+}
+
+function mapSandboxPolicyForSendUserTurn(
+  sandbox: AppServerSandboxResponse
+): AppServerSandboxPolicy {
+  if (sandbox.type === "dangerFullAccess") {
+    return {
+      type: "danger-full-access"
+    };
+  }
+
+  if (sandbox.type === "readOnly") {
+    return {
+      type: "read-only"
+    };
+  }
+
+  if (sandbox.type === "externalSandbox") {
+    return {
+      type: "external-sandbox"
+    };
+  }
+
+  return {
+    type: "workspace-write",
+    ...(sandbox.writableRoots ? { writableRoots: sandbox.writableRoots } : {}),
+    ...(sandbox.readOnlyAccess ? { readOnlyAccess: sandbox.readOnlyAccess } : {}),
+    ...(typeof sandbox.excludeSlashTmp === "boolean"
+      ? { excludeSlashTmp: sandbox.excludeSlashTmp }
+      : {}),
+    ...(typeof sandbox.excludeTmpdirEnvVar === "boolean"
+      ? { excludeTmpdirEnvVar: sandbox.excludeTmpdirEnvVar }
+      : {}),
+    ...(typeof sandbox.networkAccess === "boolean"
+      ? { networkAccess: sandbox.networkAccess }
+      : {})
+  };
 }
 
 export class AppServerClient {
@@ -155,19 +205,42 @@ export class AppServerClient {
     return parseWithSchema(AppServerStartThreadResponseSchema, result, "AppServerStartThreadResponse");
   }
 
-  public async sendUserMessage(threadId: string, text: string): Promise<void> {
-    const request = AppServerSendUserMessageRequestSchema.parse({
-      conversationId: threadId,
-      items: [
-        {
-          type: "text",
-          data: {
-            text
-          }
-        }
-      ]
+  public async resumeThread(threadId: string): Promise<AppServerResumeThreadResponse> {
+    const request = AppServerResumeThreadRequestSchema.parse({
+      threadId
     });
-    const result = await this.transport.request("sendUserMessage", request);
-    parseWithSchema(AppServerSendUserMessageResponseSchema, result, "AppServerSendUserMessageResponse");
+    const result = await this.transport.request("thread/resume", request);
+    return parseWithSchema(AppServerResumeThreadResponseSchema, result, "AppServerResumeThreadResponse");
+  }
+
+  public async sendUserMessage(threadId: string, text: string): Promise<void> {
+    const resume = await this.resumeThread(threadId);
+    if (!resume.sandbox) {
+      throw new Error("thread/resume did not return required field: sandbox");
+    }
+
+    const request = AppServerSendUserTurnRequestSchema.parse({
+      conversationId: threadId,
+      cwd: requireResumeStringField(resume.cwd, "cwd"),
+      approvalPolicy: requireResumeStringField(resume.approvalPolicy, "approvalPolicy"),
+      sandboxPolicy: mapSandboxPolicyForSendUserTurn(resume.sandbox),
+      model: requireResumeStringField(resume.model, "model"),
+      summary: "auto",
+      ...(resume.reasoningEffort ? { effort: resume.reasoningEffort } : {}),
+      items: AppServerSendUserMessageRequestSchema.parse({
+        conversationId: threadId,
+        items: [
+          {
+            type: "text",
+            data: {
+              text
+            }
+          }
+        ]
+      }).items
+    });
+
+    const result = await this.transport.request("sendUserTurn", request);
+    parseWithSchema(AppServerSendUserTurnResponseSchema, result, "AppServerSendUserTurnResponse");
   }
 }

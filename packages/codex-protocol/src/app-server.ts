@@ -52,7 +52,8 @@ export const AppServerModelSchema = z
     defaultReasoningEffort: NonEmptyStringSchema,
     inputModalities: z.array(NonEmptyStringSchema),
     supportsPersonality: z.boolean(),
-    isDefault: z.boolean()
+    isDefault: z.boolean(),
+    hidden: z.boolean().optional()
   })
   .strict();
 
@@ -91,6 +92,46 @@ export const AppServerStartThreadRequestSchema = z
   })
   .strict();
 
+export const AppServerSandboxResponseSchema = z
+  .object({
+    type: z.enum(["dangerFullAccess", "readOnly", "externalSandbox", "workspaceWrite"]),
+    writableRoots: z.array(z.string()).optional(),
+    readOnlyAccess: z
+      .object({
+        type: NonEmptyStringSchema,
+        roots: z.array(z.string()).optional()
+      })
+      .strict()
+      .optional(),
+    excludeSlashTmp: z.boolean().optional(),
+    excludeTmpdirEnvVar: z.boolean().optional(),
+    networkAccess: z.boolean().optional()
+  })
+  .strict();
+
+export const AppServerSandboxPolicySchema = z
+  .object({
+    type: z.enum(["danger-full-access", "read-only", "external-sandbox", "workspace-write"]),
+    writableRoots: z.array(z.string()).optional(),
+    readOnlyAccess: z
+      .object({
+        type: NonEmptyStringSchema,
+        roots: z.array(z.string()).optional()
+      })
+      .strict()
+      .optional(),
+    excludeSlashTmp: z.boolean().optional(),
+    excludeTmpdirEnvVar: z.boolean().optional(),
+    networkAccess: z.boolean().optional()
+  })
+  .strict();
+
+export const AppServerResumeThreadRequestSchema = z
+  .object({
+    threadId: NonEmptyStringSchema
+  })
+  .strict();
+
 export const AppServerStartThreadResponseSchema = z
   .object({
     thread: AppServerThreadListItemSchema,
@@ -98,10 +139,12 @@ export const AppServerStartThreadResponseSchema = z
     modelProvider: z.string().optional(),
     cwd: z.string().optional(),
     approvalPolicy: z.string().optional(),
-    sandbox: z.unknown().optional(),
+    sandbox: AppServerSandboxResponseSchema.optional(),
     reasoningEffort: z.string().optional()
   })
   .strict();
+
+export const AppServerResumeThreadResponseSchema = AppServerStartThreadResponseSchema;
 
 export const AppServerSendUserMessageItemSchema = z
   .object({
@@ -123,6 +166,21 @@ export const AppServerSendUserMessageRequestSchema = z
 
 export const AppServerSendUserMessageResponseSchema = z.object({}).strict();
 
+export const AppServerSendUserTurnRequestSchema = z
+  .object({
+    conversationId: NonEmptyStringSchema,
+    cwd: z.string(),
+    approvalPolicy: z.string(),
+    sandboxPolicy: AppServerSandboxPolicySchema,
+    model: z.string(),
+    summary: z.string(),
+    effort: z.string().optional(),
+    items: z.array(AppServerSendUserMessageItemSchema).min(1)
+  })
+  .strict();
+
+export const AppServerSendUserTurnResponseSchema = z.object({}).strict();
+
 export const AppServerSetModeRequestSchema = z
   .object({
     conversationId: NonEmptyStringSchema,
@@ -137,6 +195,9 @@ export type AppServerCollaborationModeListResponse = z.infer<
   typeof AppServerCollaborationModeListResponseSchema
 >;
 export type AppServerStartThreadResponse = z.infer<typeof AppServerStartThreadResponseSchema>;
+export type AppServerResumeThreadResponse = z.infer<typeof AppServerResumeThreadResponseSchema>;
+export type AppServerSandboxResponse = z.infer<typeof AppServerSandboxResponseSchema>;
+export type AppServerSandboxPolicy = z.infer<typeof AppServerSandboxPolicySchema>;
 
 export function parseAppServerListThreadsResponse(
   value: unknown
@@ -181,6 +242,16 @@ export function parseAppServerStartThreadResponse(value: unknown): AppServerStar
   const result = AppServerStartThreadResponseSchema.safeParse(value);
   if (!result.success) {
     throw ProtocolValidationError.fromZod("AppServerStartThreadResponse", result.error);
+  }
+  return result.data;
+}
+
+export function parseAppServerResumeThreadResponse(
+  value: unknown
+): AppServerResumeThreadResponse {
+  const result = AppServerResumeThreadResponseSchema.safeParse(value);
+  if (!result.success) {
+    throw ProtocolValidationError.fromZod("AppServerResumeThreadResponse", result.error);
   }
   return result.data;
 }

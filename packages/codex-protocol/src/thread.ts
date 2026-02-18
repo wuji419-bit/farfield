@@ -136,7 +136,7 @@ export const UserInputResponseItemSchema = z
     turnId: NonEmptyStringSchema,
     questions: z.array(UserInputAnsweredQuestionSchema),
     answers: z.record(z.array(z.string())),
-    completed: z.boolean()
+    completed: z.boolean().optional()
   })
   .strict();
 
@@ -193,7 +193,7 @@ export const ContextCompactionItemSchema = z
   .object({
     type: z.literal("contextCompaction"),
     id: NonEmptyStringSchema,
-    completed: z.boolean()
+    completed: z.boolean().optional()
   })
   .strict();
 
@@ -249,8 +249,8 @@ export const UserInputQuestionSchema = z
     id: NonEmptyStringSchema,
     header: z.string(),
     question: z.string(),
-    isOther: z.boolean(),
-    isSecret: z.boolean(),
+    isOther: z.boolean().default(false),
+    isSecret: z.boolean().default(false),
     options: z.array(UserInputOptionSchema)
   })
   .strict();

@@ -161,6 +161,30 @@ describe("codex-protocol schemas", () => {
     expect(parsed.turns[0]?.items[0]?.type).toBe("userInputResponse");
   });
 
+  it("parses userInputResponse item when completed is omitted", () => {
+    const parsed = parseThreadConversationState({
+      id: "thread-123",
+      turns: [
+        {
+          status: "completed",
+          items: [
+            {
+              id: "item-1",
+              type: "userInputResponse",
+              requestId: 12,
+              turnId: "turn-1",
+              questions: [{ id: "q", header: "H", question: "Q" }],
+              answers: { q: ["A"] }
+            }
+          ]
+        }
+      ],
+      requests: []
+    });
+
+    expect(parsed.turns[0]?.items[0]?.type).toBe("userInputResponse");
+  });
+
   it("parses thread conversation state with mixed text and image user content", () => {
     const parsed = parseThreadConversationState({
       id: "thread-123",
@@ -189,6 +213,40 @@ describe("codex-protocol schemas", () => {
     });
 
     expect(parsed.turns[0]?.items[0]?.type).toBe("userMessage");
+  });
+
+  it("parses user input request questions without explicit secret flags", () => {
+    const parsed = parseThreadConversationState({
+      id: "thread-123",
+      turns: [],
+      requests: [
+        {
+          method: "item/tool/requestUserInput",
+          id: 7,
+          params: {
+            threadId: "thread-123",
+            turnId: "turn-123",
+            itemId: "item-123",
+            questions: [
+              {
+                id: "scope",
+                header: "Scope",
+                question: "Choose one",
+                options: [
+                  {
+                    label: "Option A",
+                    description: "Description A"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    });
+
+    expect(parsed.requests[0]?.params.questions[0]?.isOther).toBe(false);
+    expect(parsed.requests[0]?.params.questions[0]?.isSecret).toBe(false);
   });
 
   it("parses steering user message item", () => {
@@ -369,6 +427,26 @@ describe("codex-protocol schemas", () => {
     expect(parsed.turns[0]?.items[1]?.type).toBe("webSearch");
   });
 
+  it("parses contextCompaction item when completed is omitted", () => {
+    const parsed = parseThreadConversationState({
+      id: "thread-123",
+      turns: [
+        {
+          status: "completed",
+          items: [
+            {
+              id: "item-compact",
+              type: "contextCompaction"
+            }
+          ]
+        }
+      ],
+      requests: []
+    });
+
+    expect(parsed.turns[0]?.items[0]?.type).toBe("contextCompaction");
+  });
+
   it("parses thread conversation state with modelChanged item", () => {
     const parsed = parseThreadConversationState({
       id: "thread-123",
@@ -475,7 +553,8 @@ describe("codex-protocol schemas", () => {
           defaultReasoningEffort: "xhigh",
           inputModalities: ["text", "image"],
           supportsPersonality: true,
-          isDefault: true
+          isDefault: true,
+          hidden: false
         }
       ],
       nextCursor: null

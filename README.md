@@ -45,17 +45,64 @@ That's it. Both the backend and frontend start in parallel.
 
 The frontend proxies `/api` and `/events` to the backend automatically.
 
-## Make it available remotely
+## Remote Access via Tailscale (Recommended)
 
-To access Farfield from another machine (e.g. a phone or tablet on the same network), use `dev:remote`:
+Farfield now supports a secure remote flow for iPhone access:
+
+- Network access over your private Tailscale tailnet
+- App PIN login (HTTP-only session cookie)
+- Full control remotely (send, interrupt, and respond to input requests)
+- Remote Debug endpoints disabled by default
+
+### 1. Start Tailscale on your Mac
 
 ```bash
-pnpm dev:remote
+tailscale up
 ```
 
-This binds both the backend and frontend to `0.0.0.0` instead of `127.0.0.1`, making them reachable from any device on your local network via your machine's IP address.
+### 2. Start Farfield in remote mode with a PIN
 
-> **Warning:** `dev:remote` exposes Farfield on your local network with no authentication. Only use it on trusted networks. You are responsible for securing access.
+```bash
+FARFIELD_AUTH_PIN=1234 pnpm dev:remote
+```
+
+`FARFIELD_AUTH_PIN` is required when binding `HOST=0.0.0.0`.
+
+Optional env vars:
+
+- `FARFIELD_SESSION_TTL_SECONDS` (default: `604800`, 7 days)
+- `FARFIELD_REMOTE_DEBUG_ENABLED` (default: `0`)
+- `FARFIELD_AUTH_COOKIE_NAME` (default: `farfield_session`)
+
+### 3. Get your Tailscale IP and open Farfield from iPhone
+
+```bash
+tailscale ip -4
+```
+
+Open `http://<tailscale-ip>:4312` in Safari on your iPhone (with Tailscale connected to the same tailnet), then enter your PIN.
+
+### iPhone flow
+
+1. Install and sign in to Tailscale on iPhone.
+2. Connect Tailscale on iPhone and Mac.
+3. Open `http://<tailscale-ip>:4312` in Safari.
+4. Enter your Farfield PIN on the lock screen.
+
+### Remote Debug behavior
+
+- Local loopback requests: Debug is always available.
+- Remote requests: Debug is blocked unless `FARFIELD_REMOTE_DEBUG_ENABLED=1`.
+
+### Troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `AUTH_REQUIRED` / lock screen loops | Missing or expired session | Enter PIN again via the lock screen. |
+| `FARFIELD_AUTH_PIN is required when HOST is not loopback` | `dev:remote` started without PIN | Start with `FARFIELD_AUTH_PIN=... pnpm dev:remote`. |
+| No Tailscale URLs shown | Tailscale is not installed/running | Install Tailscale and run `tailscale up`. |
+| iPhone cannot connect | Wrong address or not on same tailnet | Verify `tailscale ip -4`, then open `http://<ip>:4312`. |
+| Debug tab unavailable remotely | Remote debug is intentionally disabled | Set `FARFIELD_REMOTE_DEBUG_ENABLED=1` only when needed. |
 
 ## Other commands
 
