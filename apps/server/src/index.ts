@@ -52,6 +52,7 @@ import {
   getRemoteStatusSnapshot
 } from "./remote-status.js";
 import { resolveOwnerClientId } from "./thread-owner.js";
+import { resolveCodexExecutablePath } from "./codex-paths.js";
 
 const HOST = process.env["HOST"] ?? "127.0.0.1";
 const PORT = Number(process.env["PORT"] ?? 4311);
@@ -65,19 +66,6 @@ const LOG_RAW_PROTOCOL_ERRORS = process.env["FARFIELD_LOG_RAW_PROTOCOL_ERRORS"] 
 
 const TRACE_DIR = path.resolve(process.cwd(), "traces");
 const DEFAULT_WORKSPACE = path.resolve(process.cwd());
-
-function resolveCodexExecutablePath(): string {
-  if (process.env["CODEX_CLI_PATH"]) {
-    return process.env["CODEX_CLI_PATH"];
-  }
-
-  const desktopPath = "/Applications/Codex.app/Contents/Resources/codex";
-  if (fs.existsSync(desktopPath)) {
-    return desktopPath;
-  }
-
-  return "codex";
-}
 
 function resolveIpcSocketPath(): string {
   if (process.env["CODEX_IPC_SOCKET"]) {

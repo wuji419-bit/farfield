@@ -45,6 +45,19 @@ That's it. Both the backend and frontend start in parallel.
 
 The frontend proxies `/api` and `/events` to the backend automatically.
 
+## Hermes / CLI integration
+
+If you want Hermes or another local agent to control Codex through Farfield, keep the integration on the Farfield side:
+
+- run `pnpm --filter @farfield/server dev`
+- connect the agent to `http://127.0.0.1:4311`
+- let Farfield keep ownership of Codex IPC and app-server behavior
+
+Docs:
+
+- [Hermes integration guide](./docs/HERMES.md)
+- [Hermes 接入说明](./docs/HERMES.zh-CN.md)
+
 ## Remote Access via Tailscale (Recommended)
 
 Farfield now supports a secure remote flow for iPhone access:

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  parseAppServerListThreadsResponse,
   parseAppServerReadThreadResponse,
   parseAppServerListModelsResponse,
   parseAppServerCollaborationModeListResponse,
@@ -522,8 +523,7 @@ describe("codex-protocol schemas", () => {
           name: "Plan",
           mode: "plan",
           model: null,
-          reasoning_effort: "medium",
-          developer_instructions: "Instructions"
+          reasoning_effort: "medium"
         }
       ]
     });
@@ -538,6 +538,9 @@ describe("codex-protocol schemas", () => {
           id: "gpt-5.3-codex",
           model: "gpt-5.3-codex",
           upgrade: null,
+          upgradeInfo: {
+            eligible: true
+          },
           displayName: "GPT-5.3 Codex",
           description: "Latest frontier agentic coding model.",
           supportedReasoningEfforts: [
@@ -554,6 +557,7 @@ describe("codex-protocol schemas", () => {
           inputModalities: ["text", "image"],
           supportsPersonality: true,
           isDefault: true,
+          availabilityNux: null,
           hidden: false
         }
       ],
@@ -590,6 +594,39 @@ describe("codex-protocol schemas", () => {
     expect(parsed.thread.id).toBe("thread-123");
     expect(parsed.thread.requests).toEqual([]);
     expect(parsed.thread.turns[0]?.status).toBe("completed");
+  });
+
+  it("parses app-server thread/list response with newer thread metadata", () => {
+    const parsed = parseAppServerListThreadsResponse({
+      data: [
+        {
+          id: "thread-123",
+          preview: "hello",
+          name: null,
+          modelProvider: "openai",
+          status: {
+            kind: "idle"
+          },
+          agentNickname: null,
+          agentRole: null,
+          ephemeral: false,
+          createdAt: 1700000000,
+          updatedAt: 1700000001,
+          cwd: "/tmp/workspace",
+          path: "/tmp/rollout.jsonl",
+          cliVersion: "0.1.0",
+          source: "vscode",
+          gitInfo: null,
+          turns: []
+        }
+      ],
+      nextCursor: null,
+      pages: 1,
+      truncated: false
+    });
+
+    expect(parsed.data[0]?.agentNickname).toBeNull();
+    expect(parsed.data[0]?.ephemeral).toBe(false);
   });
 
   it("parses app-server thread/start response", () => {

@@ -27,6 +27,26 @@ export interface ChildProcessAppServerTransportOptions {
   onStderr?: (line: string) => void;
 }
 
+interface AppServerSpawnSpec {
+  command: string;
+  args: string[];
+  shell: boolean;
+}
+
+export function getAppServerSpawnSpec(
+  executablePath: string,
+  platform: NodeJS.Platform = process.platform
+): AppServerSpawnSpec {
+  // Windows npm shims are .cmd files. Node cannot spawn those directly with
+  // stdio pipes, so route only that case through the shell.
+  const useShell = platform === "win32" && /\.(cmd|bat)$/i.test(executablePath);
+  return {
+    command: executablePath,
+    args: ["app-server"],
+    shell: useShell
+  };
+}
+
 export class ChildProcessAppServerTransport implements AppServerTransport {
   private readonly executablePath: string;
   private readonly userAgent: string;
@@ -54,7 +74,8 @@ export class ChildProcessAppServerTransport implements AppServerTransport {
       return;
     }
 
-    const child = spawn(this.executablePath, ["app-server"], {
+    const spawnSpec = getAppServerSpawnSpec(this.executablePath);
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd: this.cwd,
       env: {
         ...process.env,
@@ -62,7 +83,8 @@ export class ChildProcessAppServerTransport implements AppServerTransport {
         CODEX_USER_AGENT: this.userAgent,
         CODEX_CLIENT_ID: `farfield-${randomUUID()}`
       },
-      stdio: ["pipe", "pipe", "pipe"]
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: spawnSpec.shell
     });
 
     child.on("exit", (code, signal) => {

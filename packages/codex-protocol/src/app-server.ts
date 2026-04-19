@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { NonEmptyStringSchema, NonNegativeIntSchema, NullableNonEmptyStringSchema } from "./common.js";
+import {
+  JsonValueSchema,
+  NonEmptyStringSchema,
+  NonNegativeIntSchema,
+  NullableNonEmptyStringSchema,
+  NullableStringSchema
+} from "./common.js";
 import { ProtocolValidationError } from "./errors.js";
 import { CollaborationModeSchema, ThreadConversationStateSchema } from "./thread.js";
 
@@ -7,7 +13,12 @@ export const AppServerThreadListItemSchema = z
   .object({
     id: NonEmptyStringSchema,
     preview: z.string(),
+    name: NullableStringSchema.optional(),
     modelProvider: z.string().optional(),
+    status: JsonValueSchema.optional(),
+    agentNickname: NullableStringSchema.optional(),
+    agentRole: NullableStringSchema.optional(),
+    ephemeral: z.boolean().optional(),
     createdAt: NonNegativeIntSchema,
     updatedAt: NonNegativeIntSchema,
     path: z.string().optional(),
@@ -46,6 +57,7 @@ export const AppServerModelSchema = z
     id: NonEmptyStringSchema,
     model: NonEmptyStringSchema,
     upgrade: z.union([NonEmptyStringSchema, z.null()]),
+    upgradeInfo: JsonValueSchema.optional(),
     displayName: z.string(),
     description: z.string(),
     supportedReasoningEfforts: z.array(AppServerModelReasoningEffortSchema),
@@ -53,6 +65,7 @@ export const AppServerModelSchema = z
     inputModalities: z.array(NonEmptyStringSchema),
     supportsPersonality: z.boolean(),
     isDefault: z.boolean(),
+    availabilityNux: JsonValueSchema.optional(),
     hidden: z.boolean().optional()
   })
   .strict();
@@ -70,7 +83,7 @@ export const AppServerCollaborationModeListItemSchema = z
     mode: NonEmptyStringSchema,
     model: NullableNonEmptyStringSchema,
     reasoning_effort: NullableNonEmptyStringSchema,
-    developer_instructions: z.union([z.string(), z.null()])
+    developer_instructions: JsonValueSchema.optional()
   })
   .strict();
 

@@ -27,6 +27,17 @@ violate the rules. If you think that is impossible, STOP and ask the user.
 - `pnpm test`
 - `pnpm lint`
 
+## Hermes / External Agent Integration
+
+Farfield is the compatibility layer. Do not require Hermes core patches to control Codex.
+
+- Start the HTTP bridge with `pnpm --filter @farfield/server dev`.
+- The bridge listens on `127.0.0.1:4311` by default.
+- External agents should call the local HTTP API instead of talking to Codex IPC directly.
+- If Codex is not discoverable automatically, set `CODEX_CLI_PATH`.
+- If the IPC socket is non-standard, set `CODEX_IPC_SOCKET`.
+- Keep loopback-only access unless the user explicitly asks for remote mode.
+
 ## Trace Privacy Rules (Strict)
 
 Never commit raw traces from `traces/`.
