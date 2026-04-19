@@ -98,7 +98,9 @@ export const AgentMessageItemSchema = z
   .object({
     id: NonEmptyStringSchema,
     type: z.literal("agentMessage"),
-    text: z.string()
+    text: z.string(),
+    phase: NonEmptyStringSchema.optional(),
+    memoryCitation: JsonValueSchema.optional()
   })
   .strict();
 
@@ -156,7 +158,8 @@ export const CommandExecutionItemSchema = z
     id: NonEmptyStringSchema,
     command: z.string(),
     cwd: z.string().optional(),
-    processId: z.string().optional(),
+    processId: NullableStringSchema.optional(),
+    source: NonEmptyStringSchema.optional(),
     status: NonEmptyStringSchema,
     commandActions: z.array(CommandActionSchema).optional(),
     aggregatedOutput: z.union([z.string(), z.null()]).optional(),
@@ -201,7 +204,8 @@ export const WebSearchActionSchema = z
   .object({
     type: NonEmptyStringSchema,
     query: z.string().optional(),
-    queries: z.array(z.string()).optional()
+    queries: z.array(z.string()).optional(),
+    url: NullableStringSchema.optional()
   })
   .strict();
 
@@ -223,6 +227,20 @@ export const ModelChangedItemSchema = z
   })
   .strict();
 
+export const McpToolCallItemSchema = z
+  .object({
+    type: z.literal("mcpToolCall"),
+    id: NonEmptyStringSchema,
+    server: NonEmptyStringSchema,
+    tool: NonEmptyStringSchema,
+    status: NonEmptyStringSchema,
+    arguments: JsonValueSchema.optional(),
+    result: JsonValueSchema.optional(),
+    error: JsonValueSchema.optional(),
+    durationMs: z.union([NonNegativeIntSchema, z.null()]).optional()
+  })
+  .strict();
+
 export const TurnItemSchema = z.discriminatedUnion("type", [
   UserMessageItemSchema,
   SteeringUserMessageItemSchema,
@@ -234,7 +252,8 @@ export const TurnItemSchema = z.discriminatedUnion("type", [
   FileChangeItemSchema,
   ContextCompactionItemSchema,
   WebSearchItemSchema,
-  ModelChangedItemSchema
+  ModelChangedItemSchema,
+  McpToolCallItemSchema
 ]);
 
 export const UserInputOptionSchema = z

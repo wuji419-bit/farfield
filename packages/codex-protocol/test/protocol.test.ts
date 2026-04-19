@@ -312,7 +312,8 @@ describe("codex-protocol schemas", () => {
               type: "commandExecution",
               command: "echo hello",
               cwd: "/tmp",
-              processId: "123",
+              processId: null,
+              source: "agent",
               status: "completed",
               commandActions: [
                 {
@@ -333,6 +334,29 @@ describe("codex-protocol schemas", () => {
     });
 
     expect(parsed.turns[0]?.items[0]?.type).toBe("commandExecution");
+  });
+
+  it("parses agentMessage item with commentary phase metadata", () => {
+    const parsed = parseThreadConversationState({
+      id: "thread-123",
+      turns: [
+        {
+          status: "completed",
+          items: [
+            {
+              id: "item-agent",
+              type: "agentMessage",
+              text: "Working on it",
+              phase: "commentary",
+              memoryCitation: null
+            }
+          ]
+        }
+      ],
+      requests: []
+    });
+
+    expect(parsed.turns[0]?.items[0]?.type).toBe("agentMessage");
   });
 
   it("parses command action with null path and query", () => {
@@ -415,7 +439,8 @@ describe("codex-protocol schemas", () => {
               action: {
                 type: "search",
                 query: "example query",
-                queries: ["example query"]
+                queries: ["example query"],
+                url: null
               }
             }
           ]
@@ -468,6 +493,37 @@ describe("codex-protocol schemas", () => {
     });
 
     expect(parsed.turns[0]?.items[0]?.type).toBe("modelChanged");
+  });
+
+  it("parses thread conversation state with mcpToolCall item", () => {
+    const parsed = parseThreadConversationState({
+      id: "thread-123",
+      turns: [
+        {
+          status: "completed",
+          items: [
+            {
+              id: "item-mcp",
+              type: "mcpToolCall",
+              server: "GitHub",
+              tool: "list_mcp_resources",
+              status: "failed",
+              arguments: {
+                server: "GitHub"
+              },
+              result: null,
+              error: {
+                message: "unknown MCP server"
+              },
+              durationMs: 4
+            }
+          ]
+        }
+      ],
+      requests: []
+    });
+
+    expect(parsed.turns[0]?.items[0]?.type).toBe("mcpToolCall");
   });
 
   it("parses generic ipc request frames", () => {
@@ -583,7 +639,33 @@ describe("codex-protocol schemas", () => {
               {
                 id: "item-1",
                 type: "agentMessage",
-                text: "hello"
+                text: "hello",
+                phase: "final_answer",
+                memoryCitation: null
+              },
+              {
+                id: "item-2",
+                type: "commandExecution",
+                command: "echo hello",
+                cwd: "/tmp",
+                processId: null,
+                source: "agent",
+                status: "completed"
+              },
+              {
+                id: "item-3",
+                type: "mcpToolCall",
+                server: "GitHub",
+                tool: "list_mcp_resources",
+                status: "failed",
+                arguments: {
+                  server: "GitHub"
+                },
+                result: null,
+                error: {
+                  message: "unknown MCP server"
+                },
+                durationMs: 4
               }
             ]
           }
